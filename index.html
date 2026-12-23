@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="mn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Маникюрын цаг захиалга</title>
+<style>
+:root{--bg:#fbf6f8;--card:#fff;--ink:#3b1530;--mute:#80647a;--line:#ead8e2;--accent:#a3195b;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#1d0f19;--card:#2a1724;--ink:#f7e8f1;--mute:#bd9cb2;--line:#47293d;--accent:#f27ab0;--on:#2a0a1b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:56rem;margin:auto;padding:1rem}
+h1{font-size:1.6rem;margin:.5rem 0}h2{font-size:1.05rem;margin:1.3rem 0 .5rem}
+button,input{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:999px;padding:.5rem .95rem;max-width:100%}
+button{cursor:pointer;font-weight:600;min-height:2.5rem}
+button:focus-visible,input:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button.on,button.go{background:var(--accent);color:var(--on);border-color:var(--accent)}
+button:disabled{opacity:.45;cursor:default}
+.row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
+.box{background:var(--card);border:1px solid var(--line);border-radius:1rem;padding:.9rem;margin:.6rem 0}
+.mute{color:var(--mute)}.err{color:#b00020;font-weight:700}@media(prefers-color-scheme:dark){.err{color:#ff8a9a}}
+.arts{display:grid;grid-template-columns:repeat(auto-fill,minmax(19rem,1fr));gap:.4rem}
+.arts .box{margin:0;padding:.45rem .6rem;display:flex;gap:.5rem;align-items:baseline}
+.arts .nm{flex:0 0 4.6rem;font-weight:700;overflow-wrap:anywhere}
+.arts .row{gap:.3rem}
+.arts button,.chips button{padding:.2rem .6rem;min-height:2.25rem;font-size:.95rem}
+.pickbox{position:sticky;bottom:.5rem;box-shadow:0 -4px 18px rgba(0,0,0,.18);margin-top:.8rem}
+.chips{display:flex;flex-wrap:wrap;gap:.3rem}
+.days{display:flex;gap:.4rem;overflow-x:auto;padding-bottom:.4rem}
+.days button{flex:0 0 auto;text-align:center;line-height:1.2}
+.big{font-size:1.4rem;font-weight:800}
+#msg{min-height:1.5em;font-weight:700}
+</style>
+</head>
+<body>
+<main>
+  <h1>Маникюрын цаг захиалга</h1>
+  <div id="msg" role="status" aria-live="polite"></div>
+  <div id="app"><p class="mute">Ачаалж байна…</p></div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="config.js"></script>
+<script>
+const sb = supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY);
+const $ = id => document.getElementById(id);
+function el(tag, props = {}, ...kids) { const e = document.createElement(tag); Object.assign(e, props); e.append(...kids); return e; }
+const btn = (t, f, c = '') => el('button', { type: 'button', textContent: t, onclick: f, className: c });
+const say = (t, bad) => { const m = $('msg'); m.textContent = t; m.className = bad ? 'err' : ''; };
+const WD = ['Ня', 'Да', 'Мя', 'Лх', 'Пү', 'Ба', 'Бя'];
+const money = n => Number(n).toLocaleString('mn-MN') + '₮';
+const ERR = {
+  slot_taken: 'Энэ цагийг дөнгөж сая өөр хүн авлаа. Өөр цаг сонгоно уу.',
+  bad_phone: 'Утасны дугаараа 8 оронтой тоогоор бичнэ үү.',
+  too_many_holds: 'Энэ дугаараар хүлээгдэж буй захиалга аль хэдийн байна. Эхлээд төлбөрөө хийнэ үү.'
+};
+
+// Улаанбаатарын өнөөдөр (хөтчийн цагийн бүсээс үл хамаарна)
+const ubToday = () => new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Ulaanbaatar' }));
+const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+const S = { only: null, branches: [], artists: [], branch: null, day: iso(ubToday()), slots: [], pick: null, hold: null };
+
+async function init() {
+  const [b, a] = await Promise.all([
+    sb.from('public_branches').select('id,name').order('id'),
+    sb.from('public_artists').select('id,branch_id,name').order('id')
+  ]);
+  if (b.error || a.error) return say('Өгөгдөл ачаалж чадсангүй. Дахин оролдоно уу.', true);
+  S.branches = b.data; S.artists = a.data; S.branch = S.branches[0]?.id ?? null;
+  await load();
+}
+
+async function load() {
+  S.slots = [];
+  if (S.branch) {
+    const ids = S.artists.filter(a => a.branch_id === S.branch).map(a => a.id);
+    const { data, error } = await sb.from('open_slots').select('id,artist_id,at').eq('day', S.day).in('artist_id', ids).order('at');
+    if (error) say('Цагийн мэдээлэл ачаалж чадсангүй.', true); else S.slots = data;
+  }
+  render();
+}
+
+function render() {
+  if (S.hold) return renderHold();
+  const app = $('app'), out = [];
+  if (!S.branches.length) { app.replaceChildren(el('p', { textContent: 'Салбар хараахан нэмэгдээгүй байна.' })); return; }
+
+  out.push(el('h2', { textContent: 'Салбар' }),
+    el('div', { className: 'row' }, ...S.branches.map(b => btn(b.name, () => { S.branch = b.id; S.only = null; S.pick = null; say(''); load(); }, b.id === S.branch ? 'on' : ''))));
+
+  const today = ubToday(), days = [];
+  for (let i = 0; i < 14; i++) { const d = new Date(today); d.setDate(d.getDate() + i); days.push(d); }
+  out.push(el('h2', { textContent: 'Өдөр' }),
+    el('div', { className: 'days' }, ...days.map(d => {
+      const b = btn('', () => { S.day = iso(d); S.pick = null; say(''); load(); }, iso(d) === S.day ? 'on' : '');
+      b.append(WD[d.getDay()], el('br'), `${d.getMonth() + 1}/${d.getDate()}`); return b;
+    })));
+
+  out.push(el('h2', { textContent: 'Артист, сул цаг' }));
+  const arts = S.artists.filter(a => a.branch_id === S.branch && S.slots.some(s => s.artist_id === a.id));
+  if (arts.length > 3)
+    out.push(el('div', { className: 'chips', style: 'margin-bottom:.5rem' }, btn('Бүгд', () => { S.only = null; render(); }, S.only ? '' : 'on'),
+      ...arts.map(a => btn(a.name, () => { S.only = a.id; render(); }, S.only === a.id ? 'on' : ''))));
+  const grid = el('div', { className: 'arts' });
+  for (const a of arts) {
+    if (S.only && S.only !== a.id) continue;
+    const sl = S.slots.filter(s => s.artist_id === a.id);
+    grid.append(el('div', { className: 'box' }, el('span', { className: 'nm', textContent: a.name }), el('div', { className: 'row' },
+      ...sl.map(s => btn(s.at.slice(0, 5), () => { S.pick = s; say(''); render(); setTimeout(() => $('ph')?.focus(), 0); }, S.pick?.id === s.id ? 'on' : '')))));
+  }
+  out.push(arts.length ? grid : el('p', { className: 'mute', textContent: 'Энэ өдөр сул цаг алга. Өөр өдөр сонгоно уу.' }));
+
+  if (S.pick) {
+    const a = S.artists.find(x => x.id === S.pick.artist_id);
+    out.push(el('div', { className: 'box pickbox' },
+      el('p', { style: 'margin:.1rem 0 .4rem', textContent: `${S.day}, ${S.pick.at.slice(0, 5)}, ${a?.name || ''}` }),
+      el('div', { className: 'row' },
+        el('input', { id: 'ph', placeholder: 'Утасны дугаар (8 орон)', type: 'tel', inputMode: 'numeric', maxLength: 8, autocomplete: 'tel', 'aria-label': 'Утас' }),
+        btn('Цаг авах', reserve, 'go'))));
+  }
+  app.replaceChildren(...out);
+}
+
+let busy = false;
+async function reserve() {
+  if (busy) return;
+  const phone = $('ph').value.trim();
+  if (!/^[0-9]{8}$/.test(phone)) return say(ERR.bad_phone, true);
+  busy = true; say('Түр хүлээнэ үү…');
+  const { data, error } = await sb.rpc('hold_slot', { p_slot: S.pick.id, p_phone: phone });
+  busy = false;
+  if (error) {
+    say(ERR[error.message] || 'Захиалж чадсангүй. Дахин оролдоно уу.', true);
+    if (error.message === 'slot_taken') { S.pick = null; load(); }
+    return;
+  }
+  S.hold = { ...data, phone, at: S.pick.at.slice(0, 5), day: S.day, artist: S.artists.find(x => x.id === S.pick.artist_id)?.name };
+  say(''); renderHold();
+}
+
+let timer;
+function renderHold() {
+  const h = S.hold, st = h.settings, until = new Date(h.held_until);
+  const left = el('span', { className: 'big' });
+  const tick = () => {
+    const sec = Math.max(0, Math.round((until - Date.now()) / 1000));
+    left.textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+    if (!sec) { clearInterval(timer); left.textContent = 'Хугацаа дууссан'; }
+  };
+  clearInterval(timer); tick(); timer = setInterval(tick, 1000);
+  $('app').replaceChildren(el('div', { className: 'box' },
+    el('h2', { textContent: 'Цагийг түр хадгаллаа' }),
+    el('p', {}, `${h.day}, ${h.at}, ${h.artist}`),
+    el('p', {}, `Дараах дансанд урьдчилгаа `, el('b', { textContent: money(st.deposit_amount) }), ' шилжүүлснээр захиалга баталгаажна.'),
+    el('p', {}, el('b', { textContent: st.bank_name }), el('br'), el('span', { className: 'big', textContent: st.bank_account }), el('br'), st.bank_owner),
+    el('p', {}, 'Гүйлгээний утгад утасны дугаараа бичнэ үү: ', el('b', { textContent: h.phone })),
+    el('p', {}, 'Үлдсэн хугацаа: ', left),
+    el('p', { className: 'mute', textContent: 'Хугацаанд төлбөр ороогүй бол захиалга автоматаар цуцлагдаж, цаг дахин сул болно.' }),
+    btn('Өөр цаг авах', () => { clearInterval(timer); S.hold = null; S.pick = null; load(); })));
+}
+
+init();
+setInterval(() => { if (!S.hold && !busy && !S.pick && document.visibilityState === 'visible') load(); }, 30000);
+</script>
+</body>
+</html>
