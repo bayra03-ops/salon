@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="mn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Менежер</title>
+<style>
+:root{--bg:#fbf6f8;--card:#fff;--ink:#3b1530;--mute:#80647a;--line:#ead8e2;--accent:#a3195b;--on:#fff;--warn:#fff3b0;--bad:#ffd5d5;--ok:#d9f2dd}
+@media(prefers-color-scheme:dark){:root{--bg:#1d0f19;--card:#2a1724;--ink:#f7e8f1;--mute:#bd9cb2;--line:#47293d;--accent:#f27ab0;--on:#2a0a1b;--warn:#4a4216;--bad:#4d1d25;--ok:#1d3d26}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:60rem;margin:auto;padding:1rem}
+h1{font-size:1.4rem;margin:.3rem 0}h2{font-size:1.05rem;margin:1.2rem 0 .4rem}
+button,input,select{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.4rem .7rem;max-width:100%}
+button{cursor:pointer;font-weight:600;min-height:2.2rem}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button.on,button.go{background:var(--accent);color:var(--on);border-color:var(--accent)}
+.row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin:.3rem 0}
+.box{background:var(--card);border:1px solid var(--line);border-radius:.8rem;padding:.7rem;margin:.6rem 0}
+.mute{color:var(--mute)}
+table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid var(--line);padding:.35rem .4rem;text-align:left;vertical-align:middle}
+th{font-weight:700}.num{text-align:right;font-variant-numeric:tabular-nums}
+.tag{display:inline-block;border-radius:.4rem;padding:.05rem .45rem;font-size:.85rem}
+.free{background:var(--card);border:1px solid var(--line)}.held{background:var(--warn)}.booked{background:var(--ok)}.done{background:var(--accent);color:var(--on)}.blocked{background:var(--bad)}
+.scroll{overflow-x:auto}
+#msg{min-height:1.4em;font-weight:700}
+</style>
+</head>
+<body>
+<main>
+  <h1>Салоны менежер</h1>
+  <div id="msg" role="status" aria-live="polite"></div>
+  <div id="app"></div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="config.js"></script>
+<script>
+const sb = supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY);
+const $ = id => document.getElementById(id);
+function el(tag, props = {}, ...kids) { const e = document.createElement(tag); Object.assign(e, props); e.append(...kids); return e; }
+const btn = (t, f, c = '') => el('button', { type: 'button', textContent: t, onclick: f, className: c });
+const say = (t, bad) => { $('msg').textContent = t; $('msg').style.color = bad ? '#b00020' : ''; };
+const money = n => Number(n || 0).toLocaleString('mn-MN');
+const METHOD = { transfer: 'Шилжүүлэг', cash: 'Бэлэн', pos: 'ПОС', card: 'Карт' };
+const STATUS = { free: 'Сул', held: 'Төлбөр хүлээж буй', booked: 'Баталгаажсан', done: 'Дууссан', blocked: 'Хаасан' };
+const pad = n => String(n).padStart(2, '0');
+const isoDate = d => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+const ubToday = () => { const n = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Ulaanbaatar' })); return `${n.getFullYear()}-${pad(n.getMonth() + 1)}-${pad(n.getDate())}`; };
+const addDays = (s, n) => { const d = new Date(s + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return isoDate(d); };
+const fail = e => say('Алдаа: ' + (e?.message || e), true);
+
+const S = { me: null, owner: false, tab: 'book', day: ubToday(), branches: [], artists: [], settings: {}, slots: [], conflicts: [], periodShift: 0, pay: [] };
+let timer;
+
+/* ---------- Нэвтрэх ---------- */
+async function boot() {
+  const { data } = await sb.auth.getSession();
+  if (!data.session) return loginView();
+  const { data: me, error } = await sb.from('staff').select('user_id,name,branch_id').eq('user_id', data.session.user.id).maybeSingle();
+  if (error || !me) { say('Таны бүртгэлд менежерийн эрх олгоогүй байна.', true); return loginView(true); }
+  S.me = me; S.owner = me.branch_id === null;
+  await loadRefs(); show();
+  timer = setInterval(() => { if (S.tab === 'book' && document.visibilityState === 'visible' && !document.activeElement?.matches('input,select')) loadDay(); }, 20000);
+}
+function loginView(logoutOnly) {
+  const em = el('input', { type: 'email', placeholder: 'Имэйл', autocomplete: 'username', 'aria-label': 'Имэйл' });
+  const pw = el('input', { type: 'password', placeholder: 'Нууц үг', autocomplete: 'current-password', 'aria-label': 'Нууц үг' });
+  const go = async () => { const { error } = await sb.auth.signInWithPassword({ email: em.value, password: pw.value }); if (error) return say('Имэйл эсвэл нууц үг буруу байна.', true); say(''); boot(); };
+  pw.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+  $('app').replaceChildren(el('div', { className: 'box' }, el('div', { className: 'row' }, em, pw, btn('Нэвтрэх', go, 'go'), logoutOnly ? btn('Гарах', async () => { await sb.auth.signOut(); boot(); }) : '')));
+}
+
+async function loadRefs() {
+  const [b, a, s] = await Promise.all([
+    sb.from('branches').select('*').order('id'), sb.from('artists').select('*').order('id'),
+    S.owner ? sb.from('settings').select('*') : Promise.resolve({ data: [] })]);
+  if (b.error || a.error) return fail(b.error || a.error);
+  S.branches = b.data; S.artists = a.data; S.settings = Object.fromEntries((s.data || []).map(x => [x.key, x.value]));
+}
+
+function show() {
+  const tabs = [['book', 'Захиалга'], ['plan', 'Хуваарь'], ['pay', 'Цалин']];
+  if (S.owner) tabs.push(['setup', 'Тохиргоо']);
+  const bar = el('div', { className: 'row' }, ...tabs.map(([k, n]) => btn(n, () => { S.tab = k; say(''); show(); }, S.tab === k ? 'on' : '')),
+    btn('Гарах', async () => { await sb.auth.signOut(); location.reload(); }));
+  $('app').replaceChildren(bar, el('div', { id: 'body' }));
+  ({ book: bookView, plan: planView, pay: payView, setup: setupView })[S.tab]();
+}
+
+/* ---------- Захиалга ---------- */
+async function loadDay() {
+  const ids = S.artists.map(a => a.id);
+  const [s, c] = await Promise.all([
+    sb.from('slots').select('*').eq('day', S.day).in('artist_id', ids).order('at'),
+    sb.from('sync_conflicts').select('*').eq('resolved', false).order('created_at', { ascending: false }).limit(20)]);
+  if (s.error) return fail(s.error);
+  S.slots = s.data; S.conflicts = c.data || [];
+  if (S.tab === 'book') renderBook();
+}
+function bookView() {
+  const day = el('input', { type: 'date', value: S.day, 'aria-label': 'Өдөр', onchange: e => { S.day = e.target.value; loadDay(); } });
+  $('body').replaceChildren(el('div', { className: 'row' }, btn('‹', () => { S.day = addDays(S.day, -1); bookView(); }), day, btn('›', () => { S.day = addDays(S.day, 1); bookView(); }), btn('Өнөөдөр', () => { S.day = ubToday(); bookView(); })), el('div', { id: 'list' }));
+  loadDay();
+}
+async function upd(id, patch) { const { error } = await sb.from('slots').update(patch).eq('id', id); if (error) return fail(error); say('Хадгаллаа.'); loadDay(); }
+
+function renderBook() {
+  const out = [];
+  if (S.conflicts.length) {
+    out.push(el('div', { className: 'box', style: 'background:var(--bad)' }, el('b', { textContent: 'Sheet-ийн давхцал' }),
+      ...S.conflicts.map(c => el('div', { className: 'row' }, `${c.day} ${String(c.at).slice(0, 5)} · ${artistName(c.artist_id)} · ${c.detail}`,
+        btn('Шийдсэн', async () => { await sb.from('sync_conflicts').update({ resolved: true }).eq('id', c.id); loadDay(); })))));
+  }
+  for (const b of S.branches) {
+    const arts = S.artists.filter(a => a.branch_id === b.id && a.active);
+    out.push(el('h2', { textContent: b.name }));
+    for (const a of arts) {
+      const sl = S.slots.filter(s => s.artist_id === a.id);
+      const total = sl.filter(s => s.status === 'done').reduce((n, s) => n + Number(s.amount), 0);
+      const t = el('table');
+      sl.forEach(s => t.append(slotRow(s)));
+      out.push(el('div', { className: 'box' }, el('b', { textContent: a.name }), el('span', { className: 'mute', textContent: `  ${sl.length ? sl.length + ' цаг' : 'амарна'}${total ? ' · орлого ' + money(total) : ''}` }),
+        el('div', { className: 'scroll' }, sl.length ? t : el('p', { className: 'mute', textContent: 'Энэ өдөр цаг оруулаагүй. Хуваарь хэсгээс нэмнэ үү.' }))));
+    }
+  }
+  $('list').replaceChildren(...out);
+}
+const artistName = id => S.artists.find(a => a.id === id)?.name || '';
+
+function slotRow(s) {
+  const held = s.status === 'held' && new Date(s.held_until) < new Date() ? 'free' : s.status;
+  const tr = el('tr'), td = (...k) => { const c = el('td'); c.append(...k); tr.append(c); return c; };
+  td(el('b', { textContent: s.at.slice(0, 5) }));
+  td(el('span', { className: 'tag ' + held, textContent: held === 'free' && s.status === 'held' ? 'Хугацаа дууссан' : STATUS[held] }));
+  td(s.customer_name || '', s.phone ? ' ' + s.phone : '', s.deposit_paid ? ' · урьдчилгаа ✓' : '', s.source ? el('span', { className: 'mute', textContent: ' (' + ({ web: 'вэб', sheet: 'sheet', manager: 'гараар' }[s.source]) + ')' }) : '');
+  const act = td();
+  if (s.status === 'done') act.append(`${money(s.amount)} · ${METHOD[s.pay_method]}`);
+  if (s.status === 'held') act.append(btn('Төлбөр орсон', () => upd(s.id, { status: 'booked', deposit_paid: true, held_until: null })));
+  if (s.status === 'booked') {
+    const amt = el('input', { type: 'number', inputMode: 'numeric', min: 0, step: 1000, placeholder: 'Дүн', style: 'width:6.5rem', 'aria-label': 'Үйлчилгээний дүн' });
+    const m = el('select', { 'aria-label': 'Төлбөрийн төрөл' }, ...Object.entries(METHOD).map(([k, v]) => el('option', { value: k, textContent: v })));
+    act.append(amt, m, btn('Дуусгах', () => { if (!(+amt.value > 0)) return say('Үйлчилгээний дүнг оруулна уу.', true); upd(s.id, { amount: +amt.value, pay_method: m.value }); }, 'go'));
+  }
+  if (s.status === 'free' || (s.status === 'held' && held === 'free')) {
+    act.append(btn('Гараар захиалах', () => {
+      const phone = prompt('Утасны дугаар (8 орон)', ''); if (phone === null) return;
+      if (phone && !/^[0-9]{8}$/.test(phone)) return say('Утас 8 оронтой байх ёстой.', true);
+      upd(s.id, { status: 'booked', phone: phone || null, source: 'manager', deposit_paid: confirm('Урьдчилгаа авсан уу?'), held_until: null });
+    }), btn('Хаах', () => upd(s.id, { status: 'blocked', note: 'хаасан' })), btn('Устгах', async () => { const { error } = await sb.from('slots').delete().eq('id', s.id); if (error) return fail(error); loadDay(); }));
+  }
+  if (s.status === 'blocked') act.append(btn('Нээх', () => upd(s.id, { status: 'free' })));
+  if (s.status === 'held' || s.status === 'booked') act.append(btn('Цуцлах', () => { if (confirm(`${s.at.slice(0, 5)} цагийн захиалгыг цуцлах уу?`)) upd(s.id, { status: 'free' }); }));
+  return tr;
+}
+
+/* ---------- Хуваарь ---------- */
+function planView() {
+  const sel = el('select', { id: 'pa', 'aria-label': 'Артист' }, ...S.artists.filter(a => a.active).map(a => el('option', { value: a.id, textContent: `${S.branches.find(b => b.id === a.branch_id)?.name} · ${a.name}` })));
+  const from = el('input', { type: 'date', id: 'pf', value: ubToday(), 'aria-label': 'Эхлэх өдөр' }), to = el('input', { type: 'date', id: 'pt', value: addDays(ubToday(), 13), 'aria-label': 'Дуусах өдөр' });
+  const st = el('input', { type: 'time', id: 'ps', value: '10:00', 'aria-label': 'Эхлэх цаг' }), en = el('input', { type: 'time', id: 'pe', value: '20:30', 'aria-label': 'Дуусах цаг' });
+  const step = el('select', { id: 'pd', 'aria-label': 'Нэг цагийн урт' }, ...[60, 90, 120].map(n => el('option', { value: n, textContent: n + ' минут', selected: n === 90 })));
+  const wd = ['Да', 'Мя', 'Лх', 'Пү', 'Ба', 'Бя', 'Ня'].map((n, i) => el('label', { style: 'margin-right:.6rem' }, el('input', { type: 'checkbox', value: i + 1, checked: true }), ' ' + n));
+  const go = async () => {
+    const days = wd.map(l => l.firstChild).filter(c => c.checked).map(c => +c.value);
+    if (!sel.value || !days.length || from.value > to.value || st.value >= en.value) return say('Артист, өдрүүд, цагийн хязгаараа шалгана уу.', true);
+    const { data, error } = await sb.rpc('generate_slots', { p_artist: +sel.value, p_from: from.value, p_to: to.value, p_start: st.value, p_end: en.value, p_step: +step.value, p_weekdays: days });
+    if (error) return fail(error); say(`${data} цаг нэмлээ. Одоо байгаа цагууд өөрчлөгдөөгүй.`);
+  };
+  $('body').replaceChildren(el('div', { className: 'box' },
+    el('h2', { textContent: 'Ажлын цагийн хуваарь үүсгэх' }),
+    el('p', { className: 'mute', textContent: 'Амрах өдрийг сонгохгүй орхино. Нэг өдрийн онцгой өөрчлөлтийг "Захиалга" хэсэгт цаг устгах, хаах замаар хийнэ.' }),
+    el('div', { className: 'row' }, sel), el('div', { className: 'row' }, 'Өдөр:', from, '→', to), el('div', { className: 'row' }, ...wd),
+    el('div', { className: 'row' }, 'Цаг:', st, '→', en, step), btn('Цаг үүсгэх', go, 'go')),
+    el('div', { className: 'box' }, el('h2', { textContent: 'Нэг цаг нэмэх' }), el('div', { className: 'row' },
+      el('input', { type: 'date', id: 'od', value: ubToday(), 'aria-label': 'Өдөр' }), el('input', { type: 'time', id: 'ot', value: '16:30', 'aria-label': 'Цаг' }),
+      btn('Нэмэх', async () => {
+        if (!sel.value) return;
+        const { error } = await sb.from('slots').insert({ artist_id: +sel.value, day: $('od').value, at: $('ot').value });
+        if (error) return fail(error.code === '23505' ? { message: 'Энэ цаг аль хэдийн байна.' } : error); say('Нэмлээ.');
+      }), el('span', { className: 'mute', textContent: 'Дээр сонгосон артистад нэмнэ.' }))));
+}
+
+/* ---------- Цалин ---------- */
+async function payView() {
+  const anchor = S.settings.payroll_anchor || (await sb.rpc('public_settings')).data?.payroll_anchor || '2026-12-14';
+  const t = ubToday(), idx0 = Math.floor((new Date(t) - new Date(anchor)) / 864e5 / 14);
+  const idx = idx0 + S.periodShift, from = addDays(anchor, idx * 14), to = addDays(from, 13);
+  const { data, error } = await sb.rpc('payroll', { p_from: from, p_to: to });
+  if (error) return fail(error); S.pay = data;
+  const sum = k => data.reduce((n, r) => n + Number(r[k]), 0);
+  const th = ['Салбар', 'Артист', 'Үйлчилгээ', 'Нийт орлого', 'Шилжүүлэг', 'Бэлэн', 'ПОС', 'Карт', 'Олгох цалин'];
+  const t1 = el('table', {}, el('tr', {}, ...th.map((h, i) => el('th', { textContent: h, className: i > 1 ? 'num' : '' }))));
+  data.forEach(r => t1.append(el('tr', {}, el('td', { textContent: r.branch }), el('td', { textContent: r.artist }), ...[r.cnt, r.total, r.transfer, r.cash, r.pos, r.card, r.payout].map((v, i) => el('td', { className: 'num', textContent: money(Math.round(v)), style: i === 6 ? 'font-weight:800' : '' })))));
+  t1.append(el('tr', {}, el('th', { textContent: 'Нийт', colSpan: 2 }), ...[sum('cnt'), sum('total'), sum('transfer'), sum('cash'), sum('pos'), sum('card'), sum('payout')].map(v => el('th', { className: 'num', textContent: money(Math.round(v)) }))));
+  $('body').replaceChildren(
+    el('div', { className: 'row' }, btn('‹ Өмнөх', () => { S.periodShift--; payView(); }), el('b', { textContent: `${from} → ${to}` }), btn('Дараах ›', () => { S.periodShift++; payView(); }),
+      btn('CSV татах', () => csv(from, to))),
+    el('p', { className: 'mute', textContent: 'Зөвхөн "Дууссан" төлөвтэй үйлчилгээ орно. Хувийг үйлчилгээ дуусах үед түгжинэ, тиймээс дараа нь хувь өөрчилсөн ч өмнөх тооцоо хэвээр.' }),
+    el('div', { className: 'scroll' }, t1));
+}
+function csv(from, to) {
+  const rows = [['Салбар', 'Артист', 'Үйлчилгээ', 'Нийт орлого', 'Шилжүүлэг', 'Бэлэн', 'ПОС', 'Карт', 'Олгох цалин'], ...S.pay.map(r => [r.branch, r.artist, r.cnt, r.total, r.transfer, r.cash, r.pos, r.card, Math.round(r.payout)])];
+  const body = '\ufeff' + rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
+  const a = el('a', { href: URL.createObjectURL(new Blob([body], { type: 'text/csv;charset=utf-8' })), download: `salary_${from}_${to}.csv` }); a.click();
+}
+
+/* ---------- Тохиргоо (эзэн) ---------- */
+function setupView() {
+  const nb = el('input', { placeholder: 'Шинэ салбар', maxLength: 40, 'aria-label': 'Шинэ салбар' });
+  const na = el('input', { placeholder: 'Шинэ артист', maxLength: 40, 'aria-label': 'Шинэ артист' });
+  const nbSel = el('select', { 'aria-label': 'Салбар' }, ...S.branches.map(b => el('option', { value: b.id, textContent: b.name })));
+  const nr = el('input', { type: 'number', min: 0, max: 100, step: 1, value: 50, style: 'width:4.5rem', 'aria-label': 'Хувь' });
+  const at = el('table', {}, el('tr', {}, ...['Салбар', 'Артист', 'Цалингийн хувь %', 'Идэвхтэй', ''].map(h => el('th', { textContent: h }))));
+  S.artists.forEach(a => {
+    const r = el('input', { type: 'number', min: 0, max: 100, step: 0.5, value: +(a.rate * 100).toFixed(1), style: 'width:5rem', 'aria-label': 'Хувь ' + a.name });
+    const ac = el('input', { type: 'checkbox', checked: a.active, 'aria-label': 'Идэвхтэй ' + a.name });
+    at.append(el('tr', {}, el('td', { textContent: S.branches.find(b => b.id === a.branch_id)?.name }), el('td', { textContent: a.name }), el('td', {}, r), el('td', {}, ac),
+      el('td', {}, btn('Хадгалах', async () => { const { error } = await sb.from('artists').update({ rate: r.value / 100, active: ac.checked }).eq('id', a.id); if (error) return fail(error); say('Хадгаллаа. Шинэ хувь зөвхөн дараа дуусах үйлчилгээнд үйлчилнэ.'); await loadRefs(); }))));
+  });
+  const keys = [['deposit_amount', 'Урьдчилгаа (₮)'], ['hold_minutes', 'Төлбөр хүлээх хугацаа (минут)'], ['bank_name', 'Банк'], ['bank_account', 'Дансны дугаар'], ['bank_owner', 'Дансны эзэмшигч'], ['payroll_anchor', '14 хоногийн цалингийн эхний өдөр']];
+  const inputs = keys.map(([k, l]) => [k, el('input', { value: S.settings[k] ?? '', 'aria-label': l, type: k === 'payroll_anchor' ? 'date' : 'text' }), l]);
+  $('body').replaceChildren(
+    el('div', { className: 'box' }, el('h2', { textContent: 'Салбар, артист' }),
+      el('div', { className: 'row' }, nb, btn('Салбар нэмэх', async () => { if (!nb.value.trim()) return; const { error } = await sb.from('branches').insert({ name: nb.value.trim() }); if (error) return fail(error); await loadRefs(); setupView(); })),
+      el('div', { className: 'row' }, nbSel, na, nr, '%', btn('Артист нэмэх', async () => { if (!na.value.trim() || !nbSel.value) return; const { error } = await sb.from('artists').insert({ branch_id: +nbSel.value, name: na.value.trim(), rate: nr.value / 100 }); if (error) return fail(error); await loadRefs(); setupView(); })),
+      el('div', { className: 'scroll' }, at)),
+    el('div', { className: 'box' }, el('h2', { textContent: 'Урьдчилгаа, данс, цалингийн тохиргоо' }),
+      ...inputs.map(([k, i, l]) => el('div', { className: 'row' }, el('label', { style: 'min-width:14rem', textContent: l }), i)),
+      btn('Хадгалах', async () => { for (const [k, i] of inputs) { const { error } = await sb.from('settings').upsert({ key: k, value: i.value }); if (error) return fail(error); } await loadRefs(); say('Хадгаллаа.'); }, 'go')));
+}
+
+boot();
+</script>
+</body>
+</html>
